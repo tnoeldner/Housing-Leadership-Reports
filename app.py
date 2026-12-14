@@ -58,11 +58,15 @@ else:
         user_id = getattr(st.session_state["user"], "id", None)
         user_email = getattr(st.session_state["user"], "email", None)
         if user_id and user_email:
-            profile_response = user_client.table("profiles").select("id, role").eq("id", user_id).execute()
+            profile_response = user_client.table("profiles").select("id, role, archived_at").eq("id", user_id).execute()
             profile_exists = bool(profile_response.data and isinstance(profile_response.data, list) and len(profile_response.data) > 0)
             if profile_exists:
                 # Load role from database
                 profile = profile_response.data[0]
+                if profile.get("archived_at"):
+                    st.session_state.clear()
+                    st.error("This account has been archived. Contact an administrator for access.")
+                    st.stop()
                 st.session_state["role"] = profile.get("role", "user")
             else:
                 # Create new profile with default role 'user'
@@ -4299,6 +4303,20 @@ def login_form():
             try:
                 user_session = supabase.auth.sign_in_with_password({"email": email, "password": password})
                 if getattr(user_session, "user", None):
+                    profile_response = (
+                        supabase.table("profiles")
+                        .select("archived_at")
+                        .eq("id", user_session.user.id)
+                        .execute()
+                    )
+                    profile_data = profile_response.data[0] if profile_response.data else {}
+                    if profile_data.get("archived_at"):
+                        try:
+                            supabase.auth.sign_out()
+                        except Exception as signout_error:
+                            st.warning(f"Could not clear the archived login session: {signout_error}")
+                        st.error("This account has been archived. Contact an administrator for access.")
+                        return
                     # Store user object and access token separately
                     st.session_state["user"] = user_session.user
                     st.session_state["access_token"] = getattr(getattr(user_session, "session", None), "access_token", None)

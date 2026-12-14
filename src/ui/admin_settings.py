@@ -3,7 +3,7 @@ import os
 import json
 import pandas as pd
 import tempfile
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from src.database import supabase, get_admin_client, get_user_client, log_user_activity
@@ -12,6 +12,44 @@ from src.email_service import send_email
 from src.config import ASCEND_VALUES, NORTH_VALUES, CORE_SECTIONS, get_secret
 from src.ai import generate_individual_report_summary, call_gemini_ai
 import streamlit as st
+
+
+_ARCHIVE_BAN_DURATION = "876000h"
+
+
+def _profile_label(user):
+    name = user.get("full_name") or user.get("email") or user.get("id") or "Unknown user"
+    identity = user.get("email") or user.get("id")
+    return f"{name} ({identity})" if identity and name != identity else name
+
+
+def _set_user_archived(admin_client, user_id, archived):
+    previous_ban_duration = "none" if archived else _ARCHIVE_BAN_DURATION
+    next_ban_duration = _ARCHIVE_BAN_DURATION if archived else "none"
+    admin_client.auth.admin.update_user_by_id(user_id, {"ban_duration": next_ban_duration})
+    try:
+        result = (
+            admin_client.table("profiles")
+            .update({"archived_at": datetime.now(timezone.utc).isoformat() if archived else None})
+            .eq("id", user_id)
+            .select("id")
+            .execute()
+        )
+        if not result.data:
+            raise RuntimeError("The user profile was not updated.")
+    except Exception as profile_error:
+        try:
+            admin_client.auth.admin.update_user_by_id(
+                user_id,
+                {"ban_duration": previous_ban_duration},
+            )
+        except Exception as rollback_error:
+            raise RuntimeError(
+                f"Profile update failed ({profile_error}); restoring the prior login state also failed "
+                f"({rollback_error})."
+            ) from profile_error
+        raise
+
 
 def admin_settings_page():
     if "user" not in st.session_state:
@@ -48,15 +86,17 @@ def admin_settings_page():
             # Use admin client to bypass RLS and get all profiles
             try:
                 admin_client = get_admin_client()
-                users_response = admin_client.table("profiles").select("id,full_name,title,role,supervisor_id,email").order("full_name").execute()
+                users_response = admin_client.table("profiles").select("id,full_name,title,role,supervisor_id,email,archived_at").order("full_name").execute()
             except Exception as admin_error:
                 st.warning(f"Admin client unavailable, using regular client: {admin_error}")
-                users_response = supabase.table("profiles").select("id,full_name,title,role,supervisor_id,email").order("full_name").execute()
+                users_response = supabase.table("profiles").select("id,full_name,title,role,supervisor_id,email,archived_at").order("full_name").execute()
             
-            users = users_response.data if users_response else []
+            all_users = users_response.data if users_response else []
+            users = [user for user in all_users if not user.get("archived_at")]
+            archived_users = [user for user in all_users if user.get("archived_at")]
             
             with st.expander("Debug: Email Status", expanded=False):
-                st.write(f"Loaded {len(users)} profiles")
+                st.write(f"Loaded {len(all_users)} profiles")
                 
                 # Count profiles with email
                 users_with_email = [u for u in users if u.get("email")]
@@ -81,7 +121,7 @@ def admin_settings_page():
                 supervisor_name = "Not Assigned"
                 if supervisor_id:
                     # Find the supervisor's name
-                    supervisor = next((u for u in users if u.get("id") == supervisor_id), None)
+                    supervisor = next((u for u in all_users if u.get("id") == supervisor_id), None)
                     if supervisor:
                         supervisor_name = supervisor.get("full_name", "Unknown")
                 
@@ -137,14 +177,28 @@ def admin_settings_page():
                     
                     st.divider()
                     st.subheader("Assign Supervisor")
-                    supervisor_options = ["Not Assigned"] + [u.get("full_name", "") for u in users if u.get("id") != selected_user.get("id")]
-                    
                     current_supervisor_id = selected_user.get("supervisor_id")
                     current_supervisor_name = "Not Assigned"
                     if current_supervisor_id:
-                        supervisor = next((u for u in users if u.get("id") == current_supervisor_id), None)
+                        supervisor = next((u for u in all_users if u.get("id") == current_supervisor_id), None)
                         if supervisor:
                             current_supervisor_name = supervisor.get("full_name", "Not Assigned")
+
+                    supervisor_candidates = [
+                        user for user in users if user.get("id") != selected_user.get("id")
+                    ]
+                    if current_supervisor_id and not any(
+                        user.get("id") == current_supervisor_id for user in supervisor_candidates
+                    ):
+                        current_supervisor = next(
+                            (user for user in all_users if user.get("id") == current_supervisor_id),
+                            None,
+                        )
+                        if current_supervisor:
+                            supervisor_candidates.append(current_supervisor)
+                    supervisor_options = ["Not Assigned"] + [
+                        user.get("full_name", "") for user in supervisor_candidates
+                    ]
                     
                     selected_supervisor_name = st.selectbox(
                         "Select Supervisor",
@@ -155,7 +209,10 @@ def admin_settings_page():
                     
                     new_supervisor_id = None
                     if selected_supervisor_name != "Not Assigned":
-                        supervisor = next((u for u in users if u.get("full_name") == selected_supervisor_name), None)
+                        supervisor = next(
+                            (u for u in supervisor_candidates if u.get("full_name") == selected_supervisor_name),
+                            None,
+                        )
                         if supervisor:
                             new_supervisor_id = supervisor.get("id")
                     
@@ -225,6 +282,121 @@ def admin_settings_page():
                             st.button("Email Not Available", disabled=True)
         else:
             st.info("No users found in the system.")
+
+        st.divider()
+        st.subheader("Add User")
+        st.write("Invite a new staff member. They will receive an email invitation to set up their account.")
+        with st.form("admin_add_user_form"):
+            new_user_email = st.text_input("Email", key="admin_new_user_email")
+            new_user_name = st.text_input("Full Name", key="admin_new_user_name")
+            new_user_title = st.text_input("Title/Position", key="admin_new_user_title")
+            new_user_role = st.selectbox(
+                "Role",
+                options=["user", "admin"],
+                key="admin_new_user_role",
+            )
+            supervisor_options = {"Not Assigned": None}
+            for user in users:
+                supervisor_options[_profile_label(user)] = user.get("id")
+            new_supervisor_label = st.selectbox(
+                "Supervisor",
+                options=list(supervisor_options),
+                key="admin_new_user_supervisor",
+            )
+            invite_submitted = st.form_submit_button("Send Invitation", type="primary")
+
+        if invite_submitted:
+            if not new_user_email.strip() or not new_user_name.strip():
+                st.error("Enter both an email address and full name.")
+            else:
+                invited_user_id = None
+                try:
+                    admin_client = get_admin_client()
+                    invitation = admin_client.auth.admin.invite_user_by_email(
+                        new_user_email.strip(),
+                        {"data": {"full_name": new_user_name.strip(), "title": new_user_title.strip()}},
+                    )
+                    invited_user_id = invitation.user.id if invitation.user else None
+                    if not invited_user_id:
+                        raise RuntimeError("The invitation did not return a user ID.")
+                    admin_client.table("profiles").upsert({
+                        "id": invited_user_id,
+                        "email": new_user_email.strip(),
+                        "full_name": new_user_name.strip(),
+                        "title": new_user_title.strip(),
+                        "role": new_user_role,
+                        "supervisor_id": supervisor_options[new_supervisor_label],
+                        "archived_at": None,
+                    }).execute()
+                    st.success(f"Invitation sent to {new_user_email.strip()}.")
+                    st.rerun()
+                except Exception as e:
+                    if invited_user_id:
+                        st.error(
+                            f"The invitation was sent, but the profile could not be saved. "
+                            f"Contact support before inviting this address again. Details: {e}"
+                        )
+                    else:
+                        st.error(f"Could not invite user: {e}")
+
+        st.divider()
+        st.subheader("Archive User")
+        if users:
+            archive_user_labels = {_profile_label(user): user for user in users}
+            selected_archive_label = st.selectbox(
+                "Select a user to archive",
+                options=list(archive_user_labels),
+                key="admin_archive_user_select",
+            )
+            selected_archive_user = archive_user_labels[selected_archive_label]
+            active_admin_count = sum(user.get("role") == "admin" for user in users)
+            current_user_id = getattr(st.session_state.get("user"), "id", None)
+            is_self = selected_archive_user.get("id") == current_user_id
+            is_last_admin = selected_archive_user.get("role") == "admin" and active_admin_count <= 1
+            if is_self:
+                st.warning("You cannot archive your own account.")
+            elif is_last_admin:
+                st.warning("The last active administrator cannot be archived.")
+            if st.button(
+                "Archive User",
+                key="admin_archive_user_button",
+                disabled=is_self or is_last_admin,
+            ):
+                try:
+                    _set_user_archived(
+                        get_admin_client(),
+                        selected_archive_user.get("id"),
+                        archived=True,
+                    )
+                    st.success(f"{selected_archive_label} was archived.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not archive user: {e}")
+        else:
+            st.info("There are no active users to archive.")
+
+        st.divider()
+        st.subheader("Archived Users")
+        if archived_users:
+            archived_user_labels = {_profile_label(user): user for user in archived_users}
+            selected_restore_label = st.selectbox(
+                "Select a user to restore",
+                options=list(archived_user_labels),
+                key="admin_restore_user_select",
+            )
+            if st.button("Restore User", key="admin_restore_user_button"):
+                try:
+                    _set_user_archived(
+                        get_admin_client(),
+                        archived_user_labels[selected_restore_label].get("id"),
+                        archived=False,
+                    )
+                    st.success(f"{selected_restore_label} was restored.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not restore user: {e}")
+        else:
+            st.info("There are no archived users.")
 
     with tab5:
         st.subheader("AI Prompt Templates")

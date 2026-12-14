@@ -34,6 +34,9 @@ Streamlit app for weekly impact reporting, supervisor dashboards, and admin over
 - Supervisors use **Supervisor Dashboard**, **Team Reports Viewer**, and **Form Analysis** to monitor submissions and respond.
 - Admins manage deadlines, users, AI prompts, and saved outputs from **Admin Dashboard**, **Saved Reports**, **Staff Recognition**, and **Quarterly Recognition**.
 
+### User Management
+Before using the add/archive controls, run [`add_user_archive_support.sql`](./add_user_archive_support.sql) in the Supabase SQL editor. Administrators can invite users by email from **Admin Dashboard > User Management**. Archiving blocks the account from signing in while retaining its profile and reports; archived users can be restored from the same screen. The application must have `SUPABASE_SERVICE_ROLE_KEY` configured for invitations and archive/restore actions.
+
 ## Support
 - If you cannot submit due to a passed deadline, request an admin unlock.
 - If reports or team members are missing, verify supervisor assignments in **Admin Dashboard > User Management**.
