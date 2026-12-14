@@ -1,10 +1,11 @@
 import streamlit as st
-from datetime import datetime
+from datetime import date
+import calendar
 import json
 import pandas as pd
 import io
 from src.ai import call_gemini_ai  # centralizes Gemini calls and usage logging
-from src.database import save_staff_recognition, save_staff_performance_scores, supabase
+from src.database import save_staff_performance_scores, supabase
 try:
     from zoneinfo import ZoneInfo
 except ImportError:
@@ -190,6 +191,64 @@ REMINDER:
         return None
 
 
+def _quarter_bounds(fiscal_year, quarter):
+    month = {1: 7, 2: 10, 3: 1, 4: 4}[quarter]
+    year = fiscal_year - 1 if quarter <= 2 else fiscal_year
+    end_month = month + 2
+    return date(year, month, 1), date(year, end_month, calendar.monthrange(year, end_month)[1])
+
+
+def _load_all_finalized_reports(admin):
+    reports = []
+    page_size = 1000
+    while True:
+        page = (
+            admin.table("reports")
+            .select("id, week_ending_date, team_member, user_id, report_body, well_being_rating")
+            .eq("status", "finalized")
+            .order("id")
+            .range(len(reports), len(reports) + page_size - 1)
+            .execute()
+            .data
+        )
+        if page is None:
+            raise RuntimeError("The finalized reports query returned no result.")
+        reports.extend(page)
+        if len(page) < page_size:
+            return reports
+
+
+def _validate_weekly_coverage(weekly_reports, recognition_results):
+    names = [report.get("team_member") for report in weekly_reports]
+    ids = [report.get("user_id") for report in weekly_reports]
+    if any(not isinstance(name, str) or not name.strip() for name in names) or any(not user_id for user_id in ids):
+        return "A finalized report is missing a staff name or user ID."
+    if len(set(names)) != len(names) or len(set(ids)) != len(ids):
+        return "Finalized reports contain duplicate staff names or user IDs."
+    scores = recognition_results.get("all_staff_scores")
+    if not isinstance(scores, list) or not all(isinstance(score, dict) for score in scores):
+        return "The AI did not return a valid staff score list."
+    scored_names = [score.get("staff_member") for score in scores]
+    if len(scored_names) != len(names) or set(scored_names) != set(names):
+        return "The AI did not return exactly one score entry for every staff member."
+    expected_ids = dict(zip(names, ids))
+    if any(score.get("staff_member_id") != expected_ids[score["staff_member"]] for score in scores):
+        return "One or more AI results could not be matched to the finalized report."
+    return None
+
+
+def _save_weekly_results(weekly_reports, recognition_results, week, user_id):
+    coverage_error = _validate_weekly_coverage(weekly_reports, recognition_results)
+    if coverage_error:
+        return False, f"{coverage_error} Existing results were not changed."
+    scores_result = save_staff_performance_scores(
+        recognition_results["all_staff_scores"], week, user_id, recognition_data=recognition_results
+    )
+    if not scores_result.get("success"):
+        return False, f"Could not replace weekly results: {scores_result.get('message')}"
+    return True, f"Saved recognition and {scores_result['saved_count']} scores."
+
+
 def staff_recognition_page():
     """Standalone page for weekly staff recognition.
     Handles generation, cache clearing, and display of recognition results.
@@ -207,16 +266,15 @@ def staff_recognition_page():
 
 
 
-        if is_supervisor:
-            # Use RPC to fetch finalized reports for this supervisor (works with RLS)
-            rpc_resp = supabase.rpc('get_finalized_reports_for_supervisor', {'sup_id': current_user_id}).execute()
-            all_reports = rpc_resp.data or []
-        elif user_role in ['admin', 'director']:
+        if user_role in ['admin', 'director']:
             # Admin/Director sees all finalized reports using admin client to bypass RLS
             from src.database import get_admin_client
             admin_supabase = get_admin_client()
-            response = admin_supabase.table("reports").select("week_ending_date, team_member, user_id, report_body, well_being_rating").eq("status", "finalized").execute()
-            all_reports = response.data or []
+            all_reports = _load_all_finalized_reports(admin_supabase)
+        elif is_supervisor:
+            # Use RPC to fetch finalized reports for this supervisor (works with RLS)
+            rpc_resp = supabase.rpc('get_finalized_reports_for_supervisor', {'sup_id': current_user_id}).execute()
+            all_reports = rpc_resp.data or []
         else:
             # Regular staff - might only see their own, or maybe this page isn't for them?
             # Assuming they can see their own finalized reports
@@ -242,6 +300,49 @@ def staff_recognition_page():
     except Exception as e:
         st.error(f"Error fetching reports: {e}")
         return
+
+    if user_role in ["admin", "director"]:
+        with st.expander("Bulk Generate Quarterly Recognition"):
+            st.write(
+                "Regenerate recognition for every week with finalized reports in the selected fiscal quarter. "
+                "This makes one AI request per week and replaces previously saved weekly results."
+            )
+            current_fy = date.today().year + (1 if date.today().month >= 7 else 0)
+            with st.form("bulk_weekly_recognition"):
+                fiscal_year = st.number_input("Fiscal Year", min_value=2000, max_value=2100, value=current_fy)
+                quarter = st.selectbox("Fiscal Quarter", [1, 2, 3, 4], format_func=lambda value: f"Q{value}")
+                confirmed = st.checkbox("I understand existing weekly recognition and scores will be replaced.")
+                run_bulk = st.form_submit_button("Generate Quarter")
+            if run_bulk:
+                if not confirmed:
+                    st.error("Confirm replacement of existing weekly results before starting.")
+                else:
+                    start, end = _quarter_bounds(fiscal_year, quarter)
+                    weeks = sorted(
+                        week for week in unique_dates if start.isoformat() <= week <= end.isoformat()
+                    )
+                    if not weeks:
+                        st.warning("No finalized reports were found for this quarter.")
+                    else:
+                        rubrics = load_rubrics()
+                        if not rubrics:
+                            st.error("Could not load rubrics; no weeks were processed.")
+                        else:
+                            progress = st.progress(0, text="Generating weekly recognition...")
+                            for index, week in enumerate(weeks, start=1):
+                                weekly_reports = [r for r in all_reports if r.get("week_ending_date") == week]
+                                result = evaluate_staff_performance(weekly_reports, rubrics)
+                                if result:
+                                    success, message = _save_weekly_results(
+                                        weekly_reports, result, week, current_user_id
+                                    )
+                                else:
+                                    success, message = False, "AI evaluation failed; existing results were not changed."
+                                if success:
+                                    st.success(f"{week}: {message}")
+                                else:
+                                    st.error(f"{week}: {message}")
+                                progress.progress(index / len(weeks), text=f"Processed {index} of {len(weeks)} weeks")
 
     # Generate button
     if st.button("Generate Staff Recognition"):
@@ -354,26 +455,13 @@ def staff_recognition_page():
                 # Save results
                 st.markdown("---")
                 with st.spinner("Saving recognition report and individual scores..."):
-                    # Save top performers
-                    save_result = save_staff_recognition(
-                        recognition_results, 
-                        selected_date_for_summary, 
-                        current_user_id
-                    )
-                    
-                    if save_result.get("success"):
-                        st.success(save_result.get("message"))
+                    if user_role not in ["admin", "director"]:
+                        st.error("Only administrators can replace organization-wide weekly recognition scores.")
                     else:
-                        st.error(f"Failed to save recognition: {save_result.get('message')}")
-                    
-                    # Save all individual scores
-                    scores_save_result = save_staff_performance_scores(
-                        all_staff_scores,
-                        selected_date_for_summary,
-                        current_user_id
-                    )
-                    
-                    if scores_save_result.get("success"):
-                        st.success(f"{scores_save_result.get('message')}")
-                    else:
-                        st.error(f"Failed to save individual scores: {scores_save_result.get('message')}")
+                        success, message = _save_weekly_results(
+                            weekly_reports, recognition_results, selected_date_for_summary, current_user_id
+                        )
+                        if success:
+                            st.success(message)
+                        else:
+                            st.error(message)

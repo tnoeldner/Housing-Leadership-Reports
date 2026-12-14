@@ -39,6 +39,11 @@ Before using the add/archive controls, run [`add_user_archive_support.sql`](./ad
 
 Profiles without a name appear by email or user ID in the staff directory and **Edit User** selector. Select the profile and enter its full name to make it easier to find.
 
+### Quarterly recognition scores
+Before generating weekly recognition, run [`replace_weekly_staff_scores.sql`](./replace_weekly_staff_scores.sql) in the Supabase SQL editor. This enables atomic replacement of an entire week's existing scores when an administrator regenerates recognition. Previously duplicated scores are replaced when that week is regenerated; other weeks are untouched.
+
+Quarterly ASCEND and NORTH scores are calculated from saved **weekly staff recognition** scores, not directly from submitted reports. In **Staff Recognition**, administrators can generate one week at a time or use **Bulk Generate Quarterly Recognition** to regenerate each week with finalized reports in a fiscal quarter. The bulk action makes one AI request per week and overwrites that week's prior recognition and scores. Review the per-week results and retry any failures. Then open **Quarterly Recognition** and select **Show Top Quarterly Candidates** to refresh. Candidates without saved scores in a category are not ranked in that category.
+
 ## Support
 - If you cannot submit due to a passed deadline, request an admin unlock.
 - If reports or team members are missing, verify supervisor assignments in **Admin Dashboard > User Management**.

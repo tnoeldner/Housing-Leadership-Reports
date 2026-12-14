@@ -163,20 +163,41 @@ def quarterly_recognition_page():
     candidates_key = f"{selected_fy}_Q{selected_quarter}"
     quarter_changed = st.session_state.get("candidates_key") != candidates_key
 
-    if st.button("Show Top Quarterly Candidates") or (st.session_state.get("show_candidates") and not quarter_changed):
-        needs_fetch = not st.session_state.get("show_candidates") or quarter_changed
+    requested_candidates = st.button("Show Top Quarterly Candidates")
+    if requested_candidates or (st.session_state.get("show_candidates") and not quarter_changed):
+        needs_fetch = requested_candidates or quarter_changed
         if needs_fetch:
-            st.session_state["show_candidates"] = True
-            st.session_state["candidates_key"] = candidates_key
             with st.spinner("Fetching top candidates..."):
                 st.info(f"Querying for top candidates in FY{selected_fy} Quarter {selected_quarter} ({', '.join(quarter_months)})")
                 result = select_quarterly_winners(selected_quarter, selected_fy)
                 if not result.get("success"):
+                    st.session_state["show_candidates"] = False
                     st.error(f"An error occurred: {result.get('message')}")
                     return
+                st.session_state["show_candidates"] = True
+                st.session_state["candidates_key"] = candidates_key
                 st.session_state["ascend_candidates"] = result.get("ascend_candidates", [])
                 st.session_state["north_candidates"] = result.get("north_candidates", [])
+                st.session_state["quarter_score_counts"] = result.get("score_counts", {})
+                st.session_state.pop("ascend_winner_radio", None)
+                st.session_state.pop("north_winner_radio", None)
         st.subheader(f"FY{selected_fy} Q{selected_quarter} - Top Candidates")
+        st.caption(
+            "Candidates are ranked only in categories with saved scores. Generate weekly "
+            "recognition for every finalized report week to avoid incomplete results."
+        )
+        score_counts = st.session_state.get("quarter_score_counts", {})
+        missing_categories = [
+            category for category in ("ASCEND", "NORTH")
+            if not score_counts.get(category)
+        ]
+        if missing_categories:
+            st.warning(
+                f"No saved {' or '.join(missing_categories)} scores were found for this quarter. "
+                "Weekly reports are not scored automatically: open Staff Recognition, select each "
+                "week, and generate staff recognition. Return here and select Show Top Quarterly "
+                "Candidates to refresh."
+            )
         # ASCEND
         st.markdown("### ASCEND Candidates")
         if "ascend_winner_radio" not in st.session_state:
@@ -213,7 +234,12 @@ def quarterly_recognition_page():
                 st.write(f"**Report Completion Rate:** {round(c.get('report_completion_rate', 0)*100, 1)}%" if c.get('report_completion_rate') is not None else "**Report Completion Rate:** -")
                 if c.get('north_summary'):
                     st.markdown(f"**Recognition Summary:** {c['north_summary']}")
-        if st.button("Finalize Quarterly Recognition"):
+        can_finalize = bool(
+            st.session_state.get("ascend_candidates") and st.session_state.get("north_candidates")
+        )
+        if not can_finalize:
+            st.info("Both ASCEND and NORTH candidates are required to finalize quarterly recognition.")
+        if st.button("Finalize Quarterly Recognition", disabled=not can_finalize):
             # Save the selected winners and comments
             from src.database import get_admin_client
             admin = get_admin_client()
