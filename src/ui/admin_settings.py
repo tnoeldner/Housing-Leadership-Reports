@@ -127,7 +127,7 @@ def admin_settings_page():
                 
                 user_data.append({
                     "Email": user.get("email", ""),
-                    "Name": user.get("full_name", ""),
+                    "Name": user.get("full_name") or _profile_label(user),
                     "Title": user.get("title", ""),
                     "Role": user.get("role", "user").capitalize(),
                     "Assigned To": supervisor_name,
@@ -139,19 +139,29 @@ def admin_settings_page():
             st.divider()
             st.subheader("Edit User")
             
-            # Get list of staff names for selection
-            staff_names = [user.get("full_name", "") for user in users if user.get("full_name")]
-            selected_name = st.selectbox("Select Staff Member", options=staff_names, key="user_select")
-            
-            if selected_name:
-                # Find the selected user from already-loaded users
-                selected_user = next((u for u in users if u.get("full_name") == selected_name), None)
+            users_by_id = {user["id"]: user for user in users if user.get("id")}
+            selected_user_id = st.selectbox(
+                "Select Staff Member",
+                options=list(users_by_id),
+                format_func=lambda user_id: _profile_label(users_by_id[user_id]),
+                key="user_select_id",
+            )
+
+            if selected_user_id:
+                selected_user = users_by_id[selected_user_id]
                 
                 if selected_user:
+                    selected_name = _profile_label(selected_user)
                     st.subheader(f"Editing: {selected_name}")
+
+                    new_full_name = st.text_input(
+                        "Full Name",
+                        value=selected_user.get("full_name") or "",
+                        key=f"full_name_{selected_user_id}",
+                    )
                     
                     # Email field - allow editing
-                    current_email = selected_user.get('email', '')
+                    current_email = selected_user.get('email') or ''
                     new_email = st.text_input(
                         "Email (Login)",
                         value=current_email,
@@ -223,6 +233,7 @@ def admin_settings_page():
                                 with st.spinner("Updating user..."):
                                     # Only include fields that should be updated
                                     update_data = {
+                                        "full_name": new_full_name.strip(),
                                         "role": new_role,
                                         "title": new_title,
                                         "supervisor_id": new_supervisor_id
